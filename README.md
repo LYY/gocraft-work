@@ -11,6 +11,7 @@ gocraft/work lets you enqueue and processes background jobs in Go. Jobs are dura
 * Web UI to manage failed jobs and observe the system.
 * Periodically enqueue jobs on a cron-like schedule.
 * Pause / unpause jobs and control concurrency within and across processes
+* Queue size limiting to prevent memory issues and provide backpressure
 
 ## Enqueue new jobs
 
@@ -186,8 +187,8 @@ func (c *Context) Export(job *work.Job) error {
 
 Then in the web UI, you'll see the status of the worker:
 
-| Name | Arguments | Started At | Check-in At | Check-in |
-| --- | --- | --- | --- | --- |
+| Name   | Arguments           | Started At          | Check-in At         | Check-in |
+| ------ | ------------------- | ------------------- | ------------------- | -------- |
 | export | {"account_id": 123} | 2016/07/09 04:16:51 | 2016/07/09 05:03:13 | i=335000 |
 
 ### Scheduled Jobs
@@ -237,6 +238,31 @@ You can control job concurrency using `JobOptions{MaxConcurrency: <num>}`. Unlik
 ```go
       worker_pool.JobWithOptions(jobName, JobOptions{MaxConcurrency: 1}, (*Context).WorkFxn)
 ```
+
+## Queue size limiting
+
+You can limit the size of job queues using `JobOptions{QueueSizeLimit: <num>}`. This controls the maximum number of jobs that can be enqueued for a specific job type in Redis. When the limit is reached, new jobs will be rejected with an `ErrQueueSizeLimitReached` error. This feature helps prevent memory issues and provides backpressure in high-load scenarios.
+
+```go
+// Limit the queue to maximum 1000 jobs
+pool.JobWithOptions("send_email", work.JobOptions{
+    QueueSizeLimit: 1000,
+}, (*Context).SendEmail)
+
+// Enqueue jobs - will fail when limit is reached
+enqueuer := work.NewEnqueuer("my_app_namespace", redisPool)
+job, err := enqueuer.Enqueue("send_email", work.Q{"address": "test@example.com"})
+if err == work.ErrQueueSizeLimitReached {
+    // Handle queue full scenario
+    log.Println("Queue is full, please try again later")
+}
+```
+
+**Behavior:**
+- Setting `QueueSizeLimit` to `0` (default) or negative values means no limit is enforced
+- The limit applies to both regular and scheduled jobs for the same job type
+- Unique jobs also respect the queue size limit
+- When the limit is reached, enqueue operations return `work.ErrQueueSizeLimitReached`
 
 
 ## Run the Web UI
@@ -346,17 +372,18 @@ You'll see a view that looks like this:
 * "dead jobs" - if a job exceeds its MaxFails count, it will be put on the dead job queue.
 * "paused jobs" - if paused key is present for a queue, then no jobs from that queue will be processed by any workers until that queue's paused key is removed
 * "job concurrency" - the number of jobs being actively processed  of a particular type across worker pool processes but within a single redis instance
+* "queue size limit" - the maximum number of jobs that can be enqueued for a specific job type, enforced when jobs are added to prevent queue overflow
 
 ## Benchmarks
 
 The benches folder contains various benchmark code. In each case, we enqueue 100k jobs across 5 queues. The jobs are almost no-op jobs: they simply increment an atomic counter. We then measure the rate of change of the counter to obtain our measurement.
 
-| Library | Speed |
-| --- | --- |
-| [gocraft/work](https://www.github.com/gocraft/work) | **20944 jobs/s** |
-| [jrallison/go-workers](https://www.github.com/jrallison/go-workers) | 19945 jobs/s |
-| [benmanns/goworker](https://www.github.com/benmanns/goworker) | 10328.5 jobs/s |
-| [albrow/jobs](https://www.github.com/albrow/jobs) | 40 jobs/s |
+| Library                                                             | Speed            |
+| ------------------------------------------------------------------- | ---------------- |
+| [gocraft/work](https://www.github.com/gocraft/work)                 | **20944 jobs/s** |
+| [jrallison/go-workers](https://www.github.com/jrallison/go-workers) | 19945 jobs/s     |
+| [benmanns/goworker](https://www.github.com/benmanns/goworker)       | 10328.5 jobs/s   |
+| [albrow/jobs](https://www.github.com/albrow/jobs)                   | 40 jobs/s        |
 
 
 ## gocraft
