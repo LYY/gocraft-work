@@ -333,7 +333,7 @@ func (e *Enqueuer) checkScheduledQueueSizeLimit(conn redis.Conn, jobName string)
 		local jobs = redis.call('zrange', KEYS[1], 0, -1)
 		for i = 1, #jobs do
 			local job = cjson.decode(jobs[i])
-			if job.n == ARGV[1] then
+			if job.name == ARGV[1] then
 				count = count + 1
 			end
 		end
