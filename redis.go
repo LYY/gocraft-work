@@ -72,6 +72,10 @@ func redisKeyJobsConcurrency(namespace, jobName string) string {
 	return redisKeyJobs(namespace, jobName) + ":max_concurrency"
 }
 
+func redisKeyJobsQueueLimit(namespace, jobName string) string {
+	return redisKeyJobs(namespace, jobName) + ":queue_limit"
+}
+
 func redisKeyUniqueJob(namespace, jobName string, args map[string]interface{}) (string, error) {
 	var buf bytes.Buffer
 
@@ -349,8 +353,26 @@ return requeuedCount
 // KEYS[2] = Unique job's key. Test for existence and set if we push.
 // ARGV[1] = job
 // ARGV[2] = updated job or just a 1 if arguments don't update
+// ARGV[3] = queue size limit (optional, if provided will check limit)
 var redisLuaEnqueueUnique = `
+local function checkQueueLimit(queueKey, limitStr)
+  if limitStr and limitStr ~= "" then
+    local limit = tonumber(limitStr)
+    if limit and limit > 0 then
+      local currentSize = redis.call('llen', queueKey)
+      if currentSize >= limit then
+        return false
+      end
+    end
+  end
+  return true
+end
+
 if redis.call('set', KEYS[2], ARGV[2], 'NX', 'EX', '86400') then
+  if not checkQueueLimit(KEYS[1], ARGV[3]) then
+    redis.call('del', KEYS[2])
+    return 'limit'
+  end
   redis.call('lpush', KEYS[1], ARGV[1])
   return 'ok'
 else
@@ -364,8 +386,26 @@ return 'dup'
 // ARGV[1] = job
 // ARGV[2] = updated job or just a 1 if arguments don't update
 // ARGV[3] = epoch seconds for job to be run at
+// ARGV[4] = queue size limit (optional, if provided will check limit)
 var redisLuaEnqueueUniqueIn = `
+local function checkQueueLimit(queueKey, limitStr)
+  if limitStr and limitStr ~= "" then
+    local limit = tonumber(limitStr)
+    if limit and limit > 0 then
+      local currentSize = redis.call('zcard', queueKey)
+      if currentSize >= limit then
+        return false
+      end
+    end
+  end
+  return true
+end
+
 if redis.call('set', KEYS[2], ARGV[2], 'NX', 'EX', '86400') then
+  if not checkQueueLimit(KEYS[1], ARGV[4]) then
+    redis.call('del', KEYS[2])
+    return 'limit'
+  end
   redis.call('zadd', KEYS[1], ARGV[3], ARGV[1])
   return 'ok'
 else

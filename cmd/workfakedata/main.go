@@ -6,7 +6,7 @@ import (
 	"math/rand"
 	"time"
 
-	"github.com/gocraft/work"
+	work "github.com/LYY/gocraft-work"
 	"github.com/gomodule/redigo/redis"
 )
 

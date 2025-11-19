@@ -1,11 +1,16 @@
 package work
 
 import (
+	"errors"
+	"fmt"
 	"sync"
 	"time"
 
 	"github.com/gomodule/redigo/redis"
 )
+
+// ErrQueueSizeLimitReached is returned when a job cannot be enqueued because the queue size limit has been reached.
+var ErrQueueSizeLimitReached = errors.New("queue size limit reached")
 
 // Enqueuer can enqueue jobs.
 type Enqueuer struct {
@@ -53,6 +58,11 @@ func (e *Enqueuer) Enqueue(jobName string, args map[string]interface{}) (*Job, e
 	conn := e.Pool.Get()
 	defer conn.Close()
 
+	// Check queue size limit if set
+	if err := e.checkQueueSizeLimit(conn, jobName); err != nil {
+		return nil, err
+	}
+
 	if _, err := conn.Do("LPUSH", e.queuePrefix+jobName, rawJSON); err != nil {
 		return nil, err
 	}
@@ -80,6 +90,11 @@ func (e *Enqueuer) EnqueueIn(jobName string, secondsFromNow int64, args map[stri
 
 	conn := e.Pool.Get()
 	defer conn.Close()
+
+	// Check queue size limit if set
+	if err := e.checkScheduledQueueSizeLimit(conn, jobName); err != nil {
+		return nil, err
+	}
 
 	scheduledJob := &ScheduledJob{
 		RunAt: nowEpochSeconds() + secondsFromNow,
@@ -129,6 +144,8 @@ func (e *Enqueuer) EnqueueUniqueByKey(jobName string, args map[string]interface{
 
 	if res == "ok" && err == nil {
 		return job, nil
+	} else if res == "limit" {
+		return nil, ErrQueueSizeLimitReached
 	}
 	return nil, err
 }
@@ -149,6 +166,8 @@ func (e *Enqueuer) EnqueueUniqueInByKey(jobName string, secondsFromNow int64, ar
 	res, err := enqueue(&scheduledJob.RunAt)
 	if res == "ok" && err == nil {
 		return scheduledJob, nil
+	} else if res == "limit" {
+		return nil, ErrQueueSizeLimitReached
 	}
 	return nil, err
 }
@@ -231,15 +250,105 @@ func (e *Enqueuer) uniqueJobHelper(jobName string, args map[string]interface{}, 
 			scriptArgs = append(scriptArgs, rawJSON) // ARGV[2]
 		}
 
+		// Get queue size limit for this job
+		limitKey := redisKeyJobsQueueLimit(e.Namespace, jobName)
+		limit, err := redis.Int64(conn.Do("GET", limitKey))
+		limitStr := ""
+		if err == nil && limit > 0 {
+			limitStr = fmt.Sprintf("%d", limit)
+		}
+
 		if runAt != nil { // Scheduled job so different job queue with additional arg
 			scriptArgs[0] = redisKeyScheduled(e.Namespace) // KEY[1]
 			scriptArgs = append(scriptArgs, *runAt)        // ARGV[3]
-
+			scriptArgs = append(scriptArgs, limitStr)      // ARGV[4] - queue limit for scheduled jobs
 			script = e.enqueueUniqueInScript
+		} else {
+			scriptArgs = append(scriptArgs, limitStr) // ARGV[3] - queue limit for regular jobs
 		}
 
 		return redis.String(script.Do(conn, scriptArgs...))
 	}
 
 	return enqueueFn, job, nil
+}
+
+// checkQueueSizeLimit checks if adding a new job would exceed the queue size limit
+func (e *Enqueuer) checkQueueSizeLimit(conn redis.Conn, jobName string) error {
+	// Get the queue size limit for this job type
+	limitKey := redisKeyJobsQueueLimit(e.Namespace, jobName)
+	limit, err := redis.Int64(conn.Do("GET", limitKey))
+	if err == redis.ErrNil {
+		// No limit set, allow enqueue
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	// If limit is 0 or negative, no limit is enforced
+	if limit <= 0 {
+		return nil
+	}
+
+	// Check current queue size
+	queueKey := e.queuePrefix + jobName
+	currentSize, err := redis.Int64(conn.Do("LLEN", queueKey))
+	if err != nil {
+		return err
+	}
+
+	// If adding one more job would exceed the limit, reject
+	if currentSize >= limit {
+		return ErrQueueSizeLimitReached
+	}
+
+	return nil
+}
+
+// checkScheduledQueueSizeLimit checks if adding a new scheduled job would exceed the queue size limit
+func (e *Enqueuer) checkScheduledQueueSizeLimit(conn redis.Conn, jobName string) error {
+	// Get the queue size limit for this job type
+	limitKey := redisKeyJobsQueueLimit(e.Namespace, jobName)
+	limit, err := redis.Int64(conn.Do("GET", limitKey))
+	if err == redis.ErrNil {
+		// No limit set, allow enqueue
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	// If limit is 0 or negative, no limit is enforced
+	if limit <= 0 {
+		return nil
+	}
+
+	// Check current scheduled queue size for this job type
+	// We need to count jobs of this type in the scheduled queue
+	scheduledKey := redisKeyScheduled(e.Namespace)
+	// Use a script to count jobs of specific type in the scheduled queue
+	countScript := redis.NewScript(1, `
+		local count = 0
+		local jobs = redis.call('zrange', KEYS[1], 0, -1)
+		for i = 1, #jobs do
+			local job = cjson.decode(jobs[i])
+			if job.n == ARGV[1] then
+				count = count + 1
+			end
+		end
+		return count
+	`)
+
+	currentSize, err := redis.Int64(countScript.Do(conn, scheduledKey, jobName))
+	if err != nil {
+		return err
+	}
+
+	// If adding one more job would exceed the limit, reject
+	if currentSize >= limit {
+		return ErrQueueSizeLimitReached
+	}
+
+	return nil
 }
